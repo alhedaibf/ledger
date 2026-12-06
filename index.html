@@ -297,7 +297,7 @@ body.sheet-open .sheet.open{transform:none}
 @media (max-width:900px){
   .shell{grid-template-columns:1fr}
   .rail{display:none}
-  main{padding:18px 16px 140px}
+  main{padding:calc(18px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) 140px calc(16px + env(safe-area-inset-left))}
   .figs,.leave-strip{grid-template-columns:1fr 1fr}
   .figs .fig:nth-child(3),.leave-strip .fig:nth-child(3){border-left:0;padding-left:0}
   .figs .fig:nth-child(n+3),.leave-strip .fig:nth-child(n+3){border-top:1px solid var(--line-soft)}
@@ -333,6 +333,21 @@ body.sheet-open .sheet.open{transform:none}
 .themes{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:6px}.themes button{border:1px solid var(--line);border-radius:10px;padding:8px;font-size:12.5px;color:var(--mute);text-align:left}.themes button[aria-pressed=true]{border-color:var(--saffron);color:var(--plaster)}.themes i{display:block;height:26px;border-radius:6px;margin-bottom:6px}
 
 .fab[hidden]{display:none}
+.chips.grid2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.chips.grid2 .chip{text-align:left;padding:9px 12px;border-radius:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#shSubs .chip,#shSrc .chip{padding:8px 12px}
+.ac{position:relative}
+.ac-list{display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);background:var(--night-2);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 24px rgba(20,22,50,.16);z-index:5;overflow:hidden}
+.ac-list.on{display:block}
+.ac-list button{display:block;width:100%;text-align:left;padding:11px 14px;font-size:15px;border-top:1px solid var(--line-soft)}
+.ac-list button:first-child{border-top:0}
+.ac-list button:hover,.ac-list button.on{background:var(--night-3)}
+.set-row.pd{grid-template-columns:1fr auto}
+.set-row.pd label{font-size:12.5px;color:var(--mute);display:inline-flex;align-items:center;gap:6px}
+.set-row.pd input{width:64px;text-align:right}
+.set-row.pd input[data-amt]{width:86px}
+.pdin{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.linkish{color:var(--sadu);font-size:12.5px;text-decoration:underline;text-underline-offset:2px}
 </style>
 </head>
 <body>
@@ -441,6 +456,7 @@ body.sheet-open .sheet.open{transform:none}
       <div class="cols even">
         <div class="stack">
           <section class="panel"><div class="ph"><h2>Accounts</h2><span class="sub">Tap a balance to update it</span></div><div id="accts"></div></section>
+          <section class="panel"><div class="ph"><h2>Pay days</h2><span class="sub">Reminders in Needs attention</span></div><div id="paydays"></div></section>
           <section class="panel"><div class="ph"><h2 id="loanTitle">Loan</h2><span class="sub" id="loanSub"></span></div><div id="loan"></div></section>
         </div>
         <div class="stack">
@@ -601,6 +617,18 @@ function load() {
   try { const raw = localStorage.getItem(KEY); if (raw) { S = JSON.parse(raw); const v = S.v; migrate(S); if (v !== S.v) { S.meta.dirty = (S.meta.dirty || 0) + 1; localStorage.setItem(KEY, JSON.stringify(S)); } } } catch (e) { S = null; }
 }
 
+/* people you pay a monthly salary (from the staff-salary sub bucket) */
+function detectPayees(st) {
+  const subs = Object.values(st.lists.subs || {}).flat().filter(s => /staff salary/i.test(s));
+  const tx = st.tx.filter(t => subs.includes(t.s) && t.mer);
+  if (!tx.length) return [];
+  const end = tx.reduce((m, t) => t.d > m ? t.d : m, ""), from = iso(new Date(+end.slice(0, 4), +end.slice(5, 7) - 5, 1));
+  const g = {}; tx.filter(t => t.d >= from).forEach(t => (g[t.mer] = g[t.mer] || []).push(t));
+  return Object.entries(g).filter(([, a]) => new Set(a.map(t => t.d.slice(0, 7))).size >= 2).map(([name, a]) => {
+    const last = a.sort((x, y) => x.d < y.d ? -1 : 1)[a.length - 1];
+    return {id: "pay-" + name.toLowerCase().replace(/\W+/g, "-"), name, sub: last.s, tag: last.tag || "", amount: last.a, day: 27, src: last.src || ""};
+  });
+}
 /* data migrations */
 function migrate(st) {
   if (!st) return st;
@@ -620,6 +648,10 @@ function migrate(st) {
     if (!st.loan.tag) st.loan.tag = (PROFILE.loan || {}).tag || "";
     st.deleted = st.deleted || {};
     st.v = 3;
+  }
+  if (st.v < 4) {
+    if (!st.payees) st.payees = detectPayees(st);
+    st.v = 4;
   }
   return st;
 }
@@ -719,11 +751,19 @@ function loanPaid(to = "9999") { return sum(S.tx.filter(t => t.s === S.loan.sub 
 function monthKeys(from, to) { const out = []; let d = parse(from + "-01"); while (iso(d).slice(0, 7) <= to) { out.push(iso(d).slice(0, 7)); d.setMonth(d.getMonth() + 1); } return out; }
 function loanStart() { return S.loan.startMonth || S.loan.openingDate.slice(0, 7); }
 /* J's salary is how the loan is repaid: each month of salary (1,850) counts against the loan; cash paid to J (salary or advance) is tracked separately */
+/* J's account: what he owed you at the start, plus everything paid to him (salary, advances, loans), minus each month's salary once its payday has passed.
+   Positive = he has taken more than he has earned (he owes you); negative = you still owe him. */
 function jLedger() {
   if (!S.loan.opening) return [];
-  let run = 0;
-  return monthKeys(loanStart(), TODAY.slice(0, 7)).map(key => { const paid = sum(S.tx.filter(t => t.s === S.loan.sub && t.d.startsWith(key))); run += paid - S.loan.monthly; return {key, salary: S.loan.monthly, paid, run}; });
+  let run = +S.loan.jOpen || 0;
+  return monthKeys(loanStart(), TODAY.slice(0, 7)).map(key => {
+    const paid = sum(S.tx.filter(t => t.s === S.loan.sub && t.d.startsWith(key)));
+    const pd = payday(+key.slice(0, 4), +key.slice(5) - 1), due = pd <= TODAY;
+    run += paid - (due ? S.loan.monthly : 0);
+    return {key, salary: S.loan.monthly, paid, run, due, pd};
+  });
 }
+function jToPay() { const led = jLedger(), c = led[led.length - 1]; if (!c) return 0; return c.due ? Math.max(0, -c.run) : Math.max(0, S.loan.monthly - c.run); }
 function loanMonthsCounted() { return monthKeys(loanStart(), TODAY.slice(0, 7)).filter(kk => kk < TODAY.slice(0, 7)).length; }
 function loanRemaining() { return Math.max(0, S.loan.opening - S.loan.monthly * loanMonthsCounted()); }
 function renderLoan(left) {
@@ -731,17 +771,21 @@ function renderLoan(left) {
   const L = S.loan, n = loanMonthsCounted(), led = jLedger(), cur = led[led.length - 1] || {run: 0, paid: 0, key: TODAY.slice(0, 7)};
   const months = Math.ceil(left / L.monthly), done = parse(TODAY.slice(0, 8) + "01"); done.setMonth(done.getMonth() + months);
   const curM = MN[+cur.key.slice(5) - 1];
-  const jLine = cur.run < 0 ? `<span class="warn">${fmt(-cur.run)} still to pay ${esc(payee())}</span> to cover salaries through ${curM}` : cur.run > 0 ? `${esc(payee())} has taken <b>${fmt(cur.run)}</b> in advance beyond ${curM}'s salary` : `${esc(payee())} is paid exactly through ${curM}`;
+  const who = esc(payee()), toPay = jToPay();
+  const jLine = (cur.run > 0 ? `<b>${who} owes you ${fmt(cur.run)}</b>: he has taken that much more than the salary he has earned so far` : cur.run < 0 ? `<span class="warn">You owe ${who} ${fmt(-cur.run)}</span> in salary` : `${who} is exactly even with you`)
+    + (cur.due ? "" : `. On payday, ${dayLabel(cur.pd)}, his ${curM} salary of ${fmt(L.monthly)} is due: <b>pay him ${fmt(toPay)}</b>${cur.run > 0 ? ` (${fmt(L.monthly)} less the ${fmt(cur.run)} he already has)` : ""}`);
   $("loanSub").textContent = L.what; $("loanTitle").textContent = `${L.name} loan`;
   $("loan").innerHTML = `<div class="bigline" style="margin-top:0;gap:28px"><div><label>Still owed</label><b class="num">${fmt(left)}</b></div><div><label>Repaid so far</label><b class="num">${fmt(L.opening - left)}</b></div></div>
     <div class="loanbar"><div style="width:${(1 - left / L.opening) * 100}%"></div></div>
     <p class="sub">${fmt(L.opening)} at the end of ${MN[(+loanStart().slice(5) + 10) % 12]} ${+loanStart().slice(0, 4) - (loanStart().slice(5) === "01" ? 1 : 0)}. Each month of ${esc(payee())}'s salary repays ${fmt(L.monthly)}: ${n} month${n === 1 ? "" : "s"} counted so far, the next at the end of ${curM}. Cleared around ${MN[done.getMonth()]} ${done.getFullYear()} at this pace. No interest.</p>
     <h3 style="margin-top:18px">${esc(payee())}'s salary and advances</h3>
-    <p class="sub" style="margin-top:4px">${jLine}. Advances don't change the loan; they only move money between months.</p>
-    <table class="jtable"><thead><tr><th>Month</th><th>Salary</th><th>Paid to ${esc(payee())}</th><th>Ahead (+) / still due (−)</th></tr></thead><tbody>${
-      led.slice().reverse().slice(0, jShowAll ? 99 : 6).map(r => `<tr><td>${MS[+r.key.slice(5) - 1]} ${r.key.slice(0, 4)}</td><td>${fmt(r.salary)}</td><td>${fmt(r.paid)}</td><td class="${r.run < 0 ? "warn" : ""}">${r.run > 0 ? "+" : r.run < 0 ? "−" : ""}${fmt(Math.abs(r.run))}</td></tr>`).join("")}</tbody></table>
+    <p class="sub" style="margin-top:4px">${jLine}.</p>
+    <div class="set-row" style="margin-top:6px"><span>What ${who} owed you on 1 ${MN[+loanStart().slice(5) - 1]} ${loanStart().slice(0, 4)}<small>Older loans and advances, before this table starts</small></span><input class="field num" id="jOpen" inputmode="decimal" value="${+L.jOpen || 0}"></div>
+    <table class="jtable"><thead><tr><th>Month</th><th>Salary</th><th>Paid to ${who}</th><th>He owes you (+) / you owe him (−)</th></tr></thead><tbody>${
+      led.slice().reverse().slice(0, jShowAll ? 99 : 6).map(r => `<tr><td>${MS[+r.key.slice(5) - 1]} ${r.key.slice(0, 4)}</td><td>${r.due ? fmt(r.salary) : `<span class="faint">due ${+r.pd.slice(8)} ${MS[+r.pd.slice(5, 7) - 1]}</span>`}</td><td>${fmt(r.paid)}</td><td class="${r.run < 0 ? "warn" : ""}">${r.run > 0 ? "+" : r.run < 0 ? "−" : ""}${fmt(Math.abs(r.run))}</td></tr>`).join("")}</tbody></table>
     ${led.length > 6 ? `<button class="btn small" id="jAll" style="margin-top:10px">${jShowAll ? "Show fewer" : "Show all months"}</button>` : ""}`;
   if ($("jAll")) $("jAll").onclick = () => { jShowAll = !jShowAll; renderMoney(); };
+  $("jOpen").onchange = () => { const v = parseFloat($("jOpen").value.replace(/,/g, "")); if (!isNaN(v)) { S.loan.jOpen = v; commit(`Saved what ${payee()} owed you at the start`); } };
 }
 let jShowAll = false;
 function leaveBalanceAt(date) {
@@ -770,7 +814,7 @@ function recurringCandidates(key) {
     out.push({label: last.mer || short(last.s), a: last.a, m: last.m, s: last.s, mer: last.mer, src: last.src, tag: last.tag, day, done});
   });
   // the loan
-  if (S.loan.opening) { const led = jLedger(), run = led.length ? led[led.length - 1].run : -S.loan.monthly, left = Math.max(0, -run);
+  if (S.loan.opening) { const left = jToPay();
     out.push({label: `${payee()} salary`, a: left || S.loan.monthly, m: mainOf(S.loan.sub), s: S.loan.sub, mer: S.loan.name, src: lastSourceFor(S.loan.name) || cfgSources()[0] || "", tag: S.loan.tag || "", day: 25, done: left === 0, loan: true}); }
   return out.sort((a, b) => a.day - b.day);
 }
@@ -824,7 +868,7 @@ function buildNav() {
   document.querySelectorAll("[data-v]").forEach(b => b.onclick = () => go(b.dataset.v));
 }
 function go(v) {
-  view = v;
+  view = v; hideTip();
   document.querySelectorAll(".view").forEach(s => s.classList.toggle("on", s.id === "v-" + v));
   document.querySelectorAll("[data-v]").forEach(b => { if (b.dataset.v === v) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
   $("fab").hidden = !S || v === "welcome";
@@ -943,8 +987,11 @@ function drawTrend(y) {
     g.addEventListener("click", () => { if (navRange().includes(key)) { curKey = key; renderOverview(); } });
   });
 }
-function tip(e, html) { const t = $("tip"); t.innerHTML = html; t.style.opacity = 1; const x = Math.min(e.clientX + 14, innerWidth - 270); t.style.left = x + "px"; t.style.top = (e.clientY - 12) + "px"; }
-function hideTip() { $("tip").style.opacity = 0; }
+let tipT = null;
+const noHover = matchMedia("(hover: none)").matches;
+function tip(e, html) { clearTimeout(tipT); if (noHover) tipT = setTimeout(hideTip, 2200); const t = $("tip"); t.innerHTML = html; t.style.opacity = 1; const x = Math.min(e.clientX + 14, innerWidth - 270); t.style.left = x + "px"; t.style.top = (e.clientY - 12) + "px"; }
+function hideTip() { clearTimeout(tipT); $("tip").style.opacity = 0; }
+addEventListener("scroll", hideTip, {passive: true});
 
 
 /* ============ FORECAST ============ */
@@ -1084,8 +1131,24 @@ function attentionItems() {
   // duplicates
   const dups = duplicates();
   if (dups.length) out.push({k: "r", a: `${dups.length} possible duplicate${dups.length > 1 ? "s" : ""} to review`, b: dups.slice(0, 3).map(([t]) => `${t.mer || short(t.s)} ${+t.d.slice(8)} ${MS[+t.d.slice(5, 7) - 1]}`).join(", ") + ".", act: "Review", fn: () => { go("tx"); setTimeout(() => $("dupBanner").scrollIntoView({behavior: "smooth"}), 50); }, p: 5});
+  // J's salary: reminder before the day you pay him, and a warning if it passes unpaid
+  if (S.loan.opening && S.loan.monthly) {
+    const pdDay = +S.loan.payDay || 27, last = new Date(y, m, 0).getDate();
+    const dueD = `${key}-${pad(Math.min(pdDay, last))}`, left = jToPay(), who = payee(), dd = dayDiff(TODAY, dueD);
+    const preset = {m: mainOf(S.loan.sub), s: S.loan.sub, mer: S.loan.name, tag: S.loan.tag || "", a: left, n: `${MN[m - 1]} salary`, src: lastSourceFor(S.loan.name) || S.last.src, type: typeFor(S.loan.sub)};
+    if (left > 0 && dd < 0) out.push({k: "r", a: `${who}'s ${MN[m - 1]} salary not paid yet`, b: `${fmt(left)} was due on ${dayLabel(dueD)}.`, act: "Pay", fn: () => openTx(null, preset), p: 0});
+    else if (left > 0 && dd <= 5) out.push({k: "s", a: `Pay ${who}'s ${MN[m - 1]} salary`, b: `${fmt(left)} left after advances, due ${dd === 0 ? "today" : dayLabel(dueD)}.`, act: dd === 0 ? "Pay" : "Add", fn: () => openTx(null, preset), p: 1});
+  }
+  (S.payees || []).forEach(pp => {
+    const last = new Date(y, m, 0).getDate(), dueD = `${key}-${pad(Math.min(+pp.day || 27, last))}`, dd = dayDiff(TODAY, dueD);
+    const paid = sum(S.tx.filter(t => t.d.startsWith(key) && t.s === pp.sub && t.mer === pp.name)), left = Math.max(0, Math.round((pp.amount - paid) * 100) / 100);
+    const preset = {m: mainOf(pp.sub), s: pp.sub, mer: pp.name, tag: pp.tag || "", a: left, n: `${MN[m - 1]} salary`, src: pp.src || S.last.src, type: typeFor(pp.sub)};
+    if (left > 0 && dd < 0) out.push({k: "r", a: `${pp.name}'s ${MN[m - 1]} salary not paid yet`, b: `${fmt(left)} was due on ${dayLabel(dueD)}.`, act: "Pay", fn: () => openTx(null, preset), p: 0});
+    else if (left > 0 && dd <= 5) out.push({k: "s", a: `Pay ${pp.name}'s ${MN[m - 1]} salary`, b: `${fmt(left)}${paid ? " left" : ""}, due ${dd === 0 ? "today" : dayLabel(dueD)}.`, act: dd === 0 ? "Pay" : "Add", fn: () => openTx(null, preset), p: 1});
+  });
   // recurring due
-  const due = recurringCandidates(key).filter(r => !r.done && r.day <= +TODAY.slice(8) + 2);
+  const payNames = (S.payees || []).map(pp => pp.name);
+  const due = recurringCandidates(key).filter(r => !r.done && !r.loan && !payNames.includes(r.mer) && r.day <= +TODAY.slice(8) + 2);
   if (due.length) out.push({k: "s", a: `${due.length} recurring item${due.length > 1 ? "s" : ""} not logged yet`, b: due.slice(0, 4).map(r => r.label).join(", ") + ".", act: "Add", fn: () => openTx(), p: 4});
   // leave
   const upcoming = Object.keys(S.vac).filter(d => d > TODAY && d <= addDays(TODAY, 7)).sort();
@@ -1144,7 +1207,7 @@ function renderTx() {
     rows = S.income.filter(t => (!mo || t.d.startsWith(mo)) && (!mb || t.type === mb) && (!src || t.acct === src)
       && (isNaN(mn) || t.a >= mn) && (isNaN(mx) || t.a <= mx) && (!q || [t.type, t.n, t.acct].join(" ").toLowerCase().includes(q)));
   }
-  rows = rows.slice().sort((a, b) => a.d < b.d ? 1 : a.d > b.d ? -1 : 0);
+  rows = rows.slice().reverse(); /* newest date first; within a day, the latest entry first */
   $("txSum").innerHTML = `<span class="num">${rows.length.toLocaleString()}</span> ${txKind === "spend" ? "transactions" : "entries"} · <b class="num">SAR ${fmt2(sum(rows))}</b>`;
   const show = rows.slice(0, txLimit); let html = "", cur = "";
   show.forEach(t => {
@@ -1222,48 +1285,52 @@ function openTx(t, preset) {
     ${due.length ? `<span class="fl">Recurring, not logged this month: tap to fill in</span><div class="chips" id="shDue">${due.map((r, i) => `<button class="chip due" data-r="${i}">${esc(r.label)} · <b class="num">${fmtA(r.a)}</b></button>`).join("")}</div>` : ""}
     <label class="amount"><span>SAR</span><input id="shAmt" inputmode="decimal" placeholder="0" aria-label="Amount" value="${st.a}" autofocus></label>
     <div class="err" id="shErr"></div>
-    <span class="fl">Main bucket</span><div class="chips" id="shMain"></div>
+    <span class="fl">Main bucket</span><div class="chips grid2" id="shMain" role="group" aria-label="Main bucket"></div>
+    <span class="fl" id="shSubLbl">Sub bucket</span><div class="chips" id="shSubs" role="group" aria-label="Sub bucket"></div>
     <div id="shSugWrap"><span class="fl">Usually in this bucket: tap to fill in</span><div class="chips" id="shSug"></div></div>
-    <span class="fl">Sub bucket</span><select class="field" id="shSub" aria-label="Sub bucket"></select>
     <p class="sub" id="shHelp" style="margin-top:8px"></p>
-    <div class="row2"><div><span class="fl">Date</span><input class="field" type="date" id="shDate" value="${st.d}"></div>
-      <div><span class="fl">Paid with</span><select class="field" id="shSrc"></select></div></div>
-    <span class="fl">Merchant</span><input class="field" id="shMer" list="merList" value="${esc(st.mer)}" placeholder="e.g. Carrefour"><datalist id="merList"></datalist>
+    <span class="fl">Paid with</span><div class="chips" id="shSrc" role="group" aria-label="Paid with"></div>
+    <span class="fl">Date</span><input class="field" type="date" id="shDate" value="${st.d}">
+    <span class="fl">Merchant</span><div class="ac"><input class="field" id="shMer" value="${esc(st.mer)}" placeholder="Start typing, e.g. Carr…" autocomplete="off" autocapitalize="words" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="shMerList"><div class="ac-list" id="shMerList" role="listbox"></div></div>
     <div class="row2"><div><span class="fl">Notes</span><input class="field" id="shNotes" value="${esc(st.n)}"></div>
       <div><span class="fl">Tag</span><select class="field" id="shTag" aria-label="Tag"></select></div></div>
     <span class="fl">Type</span><div class="seg" id="shType">${TYPES.map(x => `<button aria-pressed="${x === st.type}" data-t="${x}">${x}</button>`).join("")}</div>
     <div class="actions">${edit ? `<button class="btn danger" id="shDel">Delete</button>` : ""}<button class="btn primary" id="shSave">${edit ? "Save changes" : "Add transaction"}</button></div>`);
-  const drawSrc = () => { $("shSrc").innerHTML = [...new Set([...cfgSources(), st.src].filter(Boolean))].map(s => `<option ${s === st.src ? "selected" : ""}>${esc(s)}</option>`).join(""); };
+  const drawSrc = () => {
+    const list = [...new Set([...cfgSources(), st.src].filter(Boolean))];
+    $("shSrc").innerHTML = list.map(s => `<button class="chip" aria-pressed="${s === st.src}" data-src="${esc(s)}">${esc(s)}</button>`).join("");
+    $("shSrc").querySelectorAll(".chip").forEach(c => c.onclick = () => { st.src = c.dataset.src; drawSrc(); });
+  };
   const drawTags = () => {
-    const used = tagsFor(st.s), list = allTags || !used.length ? S.lists.tags : used;
+    const used = tagsFor(st.s), list = allTags || !used.length ? S.lists.tags.slice() : used;
     if (st.tag && !list.includes(st.tag)) list.unshift(st.tag);
     $("shTag").innerHTML = `<option value="">No tag</option>` + list.map(x => `<option ${x === st.tag ? "selected" : ""}>${esc(x)}</option>`).join("") + (!allTags && used.length && used.length < S.lists.tags.length ? `<option value="__all">Show all tags…</option>` : "");
   };
   const drawMain = () => {
     $("shMain").innerHTML = S.lists.mains.map(m => `<button class="chip" aria-pressed="${m === st.m}" data-m="${esc(m)}">${esc(short(m))}</button>`).join("");
-    $("shMain").querySelectorAll(".chip").forEach(c => c.onclick = () => { st.m = c.dataset.m; st.s = topSub(st.m); st.tag = ""; st.mer = ""; $("shMer").value = ""; drawMain(); drawSub(); drawSug(); });
+    $("shMain").querySelectorAll(".chip").forEach(c => c.onclick = () => { st.m = c.dataset.m; st.s = topSub(st.m); st.tag = ""; drawMain(); drawSub(); drawSug(); $("shSubLbl").scrollIntoView({block: "nearest", behavior: reduced ? "auto" : "smooth"}); });
   };
   let sugs = [];
   const drawSug = () => {
     sugs = edit ? [] : txSuggestions(st.m);
     $("shSugWrap").style.display = sugs.length ? "" : "none";
     $("shSug").innerHTML = sugs.map((g, i) => `<button class="chip" data-g="${i}">${esc([short(g.s), g.mer, g.tag && g.tag.replace(/^\w+:\s*/, "")].filter(Boolean).join(" · "))}</button>`).join("");
-    $("shSug").querySelectorAll(".chip").forEach(c => c.onclick = () => fill(sugs[+c.dataset.g], c));
+    $("shSug").querySelectorAll(".chip").forEach(c => c.onclick = () => fill({...sugs[+c.dataset.g], a: null}, c));
   };
   const drawHelp = () => {
-    if (st.s === S.loan.sub && S.loan.opening) { const led = jLedger(), c = led[led.length - 1], who = payee(), mn = MN[+c.key.slice(5) - 1];
-      $("shHelp").textContent = `${who}'s salary is ${fmt(S.loan.monthly)} a month. Paid ${fmt(c.paid)} in ${mn}. ${c.run < 0 ? `${fmt(-c.run)} still to pay to cover everything through ${mn}.` : c.run > 0 ? `${who} is ${fmt(c.run)} ahead (advance).` : `Paid up through ${mn}.`}`; }
+    if (st.s === S.loan.sub && S.loan.opening) { const led = jLedger(), c = led[led.length - 1], who = payee(), pay = jToPay();
+      $("shHelp").textContent = `${who}'s salary is ${fmt(S.loan.monthly)} a month. ${c.run > 0 ? `He owes you ${fmt(c.run)} so far.` : c.run < 0 ? `You owe him ${fmt(-c.run)}.` : "You're even."} ${c.due ? (pay ? `${fmt(pay)} is still due.` : "Nothing due until next payday.") : `Pay him ${fmt(pay)} on the ${+S.loan.payDay || 27}th. Anything you give him before your payday counts as an advance.`}`; }
     else $("shHelp").textContent = "";
   };
   const drawSub = () => {
     const subs = S.lists.subs[st.m] || [];
     if (!subs.includes(st.s)) st.s = subs[0];
-    $("shSub").innerHTML = subs.map(s => `<option ${s === st.s ? "selected" : ""}>${esc(s)}</option>`).join("");
-    if (!edit) { st.type = typeFor(st.s); drawType(); }
-    const mers = {}; S.tx.forEach(t => { if (t.s === st.s && t.mer) mers[t.mer] = (mers[t.mer] || 0) + 1; });
-    $("merList").innerHTML = Object.entries(mers).sort((a, b) => b[1] - a[1]).slice(0, 30).map(([m]) => `<option value="${esc(m)}">`).join("");
+    const freq = {}; S.tx.forEach(x => { if (x.m === st.m) freq[x.s] = (freq[x.s] || 0) + 1; });
+    const ordered = subs.slice().sort((a, b) => (freq[b] || 0) - (freq[a] || 0));
+    $("shSubs").innerHTML = ordered.map(s => `<button class="chip" aria-pressed="${s === st.s}" data-s="${esc(s)}">${esc(short(s))}</button>`).join("");
+    $("shSubs").querySelectorAll(".chip").forEach(c => c.onclick = () => { st.s = c.dataset.s; st.tag = ""; drawSub(); });
+    if (!edit) { st.type = typeFor(st.s); drawType(); const s = lastSourceFor(null, st.s); if (s) { st.src = s; drawSrc(); } }
     allTags = false; drawTags(); drawHelp();
-    if (!edit) { const s = lastSourceFor(null, st.s); if (s) { st.src = s; drawSrc(); } }
   };
   const drawType = () => $("shType").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.t === st.type));
   const fill = (r, chip) => {
@@ -1274,14 +1341,36 @@ function openTx(t, preset) {
     drawMain(); drawSub(); st.tag = r.tag || ""; st.src = r.src || st.src; drawTags(); drawSrc(); drawSug();
     document.querySelectorAll("#sheet .chip.picked").forEach(x => x.classList.remove("picked"));
     if (chip) chip.classList.add("picked");
-    $("shAmt").focus(); $("shAmt").select();
+    $("shAmt").focus(); if (r.a) $("shAmt").select();
   };
+  // merchant autocomplete: matches anywhere in the name, this sub bucket's merchants first
+  const merCounts = {}; S.tx.forEach(x => { if (x.mer) { const kk = x.mer; merCounts[kk] = merCounts[kk] || {n: 0, subs: {}}; merCounts[kk].n++; merCounts[kk].subs[x.s] = (merCounts[kk].subs[x.s] || 0) + 1; } });
+  let acIdx = -1, acItems = [];
+  const acClose = () => { $("shMerList").innerHTML = ""; $("shMerList").classList.remove("on"); $("shMer").setAttribute("aria-expanded", "false"); acIdx = -1; };
+  const acPick = name => { $("shMer").value = name; st.mer = name; acClose(); if (!edit) { const s = lastSourceFor(name); if (s) { st.src = s; drawSrc(); } } };
+  const acDraw = () => {
+    const q = $("shMer").value.trim().toLowerCase();
+    if (!q) { acClose(); return; }
+    acItems = Object.entries(merCounts).filter(([m]) => m.toLowerCase().includes(q) && m.toLowerCase() !== q)
+      .sort((a, b) => ((b[1].subs[st.s] || 0) * 100 + b[1].n + (b[0].toLowerCase().startsWith(q) ? 1e6 : 0)) - ((a[1].subs[st.s] || 0) * 100 + a[1].n + (a[0].toLowerCase().startsWith(q) ? 1e6 : 0)))
+      .slice(0, 6).map(([m]) => m);
+    if (!acItems.length) { acClose(); return; }
+    $("shMerList").innerHTML = acItems.map((m, i) => `<button type="button" role="option" class="${i === acIdx ? "on" : ""}" data-i="${i}">${esc(m)}</button>`).join("");
+    $("shMerList").classList.add("on"); $("shMer").setAttribute("aria-expanded", "true");
+    $("shMerList").querySelectorAll("button").forEach(b => b.onmousedown = e => { e.preventDefault(); acPick(acItems[+b.dataset.i]); });
+  };
+  $("shMer").oninput = () => { acIdx = -1; acDraw(); };
+  $("shMer").onkeydown = e => {
+    if (!acItems.length || !$("shMerList").classList.contains("on")) return;
+    if (e.key === "ArrowDown") { acIdx = Math.min(acItems.length - 1, acIdx + 1); acDraw(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { acIdx = Math.max(0, acIdx - 1); acDraw(); e.preventDefault(); }
+    else if (e.key === "Enter" && acIdx >= 0) { acPick(acItems[acIdx]); e.preventDefault(); }
+    else if (e.key === "Escape") { acClose(); e.stopPropagation(); }
+  };
+  $("shMer").onblur = () => setTimeout(acClose, 150);
   drawSrc(); drawMain(); drawSub(); drawSug();
   if (edit || preset) { st.tag = (edit ? t.tag : preset.tag) || st.tag; drawTags(); if (edit) { st.src = t.src; drawSrc(); } }
-  $("shSub").onchange = () => { st.s = $("shSub").value; st.tag = ""; drawSub(); };
   $("shTag").onchange = () => { if ($("shTag").value === "__all") { allTags = true; st.tag = ""; drawTags(); $("shTag").focus(); } else st.tag = $("shTag").value; };
-  $("shSrc").onchange = () => st.src = $("shSrc").value;
-  $("shMer").onchange = () => { if (!edit) { const s = lastSourceFor($("shMer").value.trim()); if (s) { st.src = s; drawSrc(); } } };
   $("shType").querySelectorAll("button").forEach(b => b.onclick = () => { st.type = b.dataset.t; drawType(); });
   $("shClose").onclick = closeSheet;
   $("shAmt").onkeydown = e => { if (e.key === "Enter") $("shSave").click(); };
@@ -1290,10 +1379,10 @@ function openTx(t, preset) {
   $("shSave").onclick = () => {
     const raw = $("shAmt").value.replace(/,/g, "").trim();
     let a = /^[\d.+\-\s]+$/.test(raw) ? raw.split("+").reduce((s, x) => s + (parseFloat(x) || 0), 0) : parseFloat(raw);
-    if (!(a > 0)) { $("shErr").textContent = "Enter an amount above zero. You can type 12+8 to add them up."; $("shAmt").focus(); return; }
+    if (!(a > 0)) { $("shErr").textContent = "Enter an amount above zero. You can type 12+8 to add them up."; $("shAmt").focus(); $("shAmt").scrollIntoView({block: "center"}); return; }
     if (!$("shDate").value) { $("shErr").textContent = "Pick a date."; return; }
     const tag = $("shTag").value === "__all" ? "" : $("shTag").value;
-    saveTx({...st, a: Math.round(a * 100) / 100, d: $("shDate").value, s: $("shSub").value, src: $("shSrc").value, mer: $("shMer").value.trim(), n: $("shNotes").value.trim(), tag});
+    saveTx({...st, a: Math.round(a * 100) / 100, d: $("shDate").value, s: st.s, src: st.src, mer: $("shMer").value.trim(), n: $("shNotes").value.trim(), tag});
   };
 }
 function saveTx(t) {
@@ -1371,7 +1460,7 @@ function renderMoney() {
   }).join("");
   $("accts").querySelectorAll(".bal").forEach(b => b.onclick = () => editBalance(b));
   // loan
-  renderLoan(loanLeft);
+  renderLoan(loanLeft); renderPaydays();
   // deposits
   const actDeps = S.deposits.filter(d => d.status === "active").sort((a, b) => depositMaturity(a) < depositMaturity(b) ? -1 : 1);
   $("deps").innerHTML = actDeps.map(d => {
@@ -1390,6 +1479,30 @@ function renderMoney() {
   }</tbody></table><p class="sub" style="margin-top:10px">Tap a value to update it, or to change a platform's status.</p>`;
   $("plats").querySelectorAll("[data-plat]").forEach(b => b.onclick = () => openPlatform(S.platforms.find(p => p.name === b.dataset.plat)));
   drawInvChart();
+}
+function renderPaydays() {
+  const ord = n => n + (n % 10 === 1 && n !== 11 ? "st" : n % 10 === 2 && n !== 12 ? "nd" : n % 10 === 3 && n !== 13 ? "rd" : "th");
+  const rows = [];
+  if (S.loan.opening && S.loan.monthly) rows.push(`<div class="set-row pd"><span>${esc(payee())}<small>Salary ${fmt(S.loan.monthly)} · repays the ${esc(S.loan.name)} loan · ${fmt(jToPay())} to pay this month</small></span><label>Day <input class="field num" data-jday value="${+S.loan.payDay || 27}" inputmode="numeric" aria-label="Day you pay ${esc(payee())}"></label></div>`);
+  (S.payees || []).forEach((pp, i) => rows.push(`<div class="set-row pd"><span>${esc(pp.name)}<small>${esc(short(pp.sub))} · paid on the ${ord(+pp.day || 27)} · <button class="linkish" data-rm="${i}">Remove</button></small></span><span class="pdin"><label>SAR <input class="field num" data-amt="${i}" value="${pp.amount}" inputmode="decimal" aria-label="${esc(pp.name)} salary"></label><label>Day <input class="field num" data-day="${i}" value="${+pp.day || 27}" inputmode="numeric" aria-label="Day you pay ${esc(pp.name)}"></label></span></div>`));
+  $("paydays").innerHTML = (rows.join("") || '<p class="empty">No one yet.</p>') + `<div class="btnrow"><button class="btn small" id="pdAdd">Add a person</button></div>`;
+  const day = v => { v = Math.round(+v); return v >= 1 && v <= 31 ? v : null; };
+  const jd = $("paydays").querySelector("[data-jday]"); if (jd) jd.onchange = () => { const v = day(jd.value); if (v) { S.loan.payDay = v; commit(`${payee()} is paid on the ${ord(v)}`); } };
+  $("paydays").querySelectorAll("[data-day]").forEach(inp => inp.onchange = () => { const v = day(inp.value), pp = S.payees[+inp.dataset.day]; if (v) { pp.day = v; commit(`${pp.name} is paid on the ${ord(v)}`); } });
+  $("paydays").querySelectorAll("[data-amt]").forEach(inp => inp.onchange = () => { const v = parseFloat(inp.value.replace(/,/g, "")), pp = S.payees[+inp.dataset.amt]; if (v > 0) { pp.amount = v; commit(`${pp.name}'s salary set to ${fmt(v)}`); } });
+  $("paydays").querySelectorAll("[data-rm]").forEach(b => b.onclick = () => { const [pp] = S.payees.splice(+b.dataset.rm, 1); commit(`${pp.name} removed from pay days`); });
+  $("pdAdd").onclick = () => {
+    const subs = Object.values(S.lists.subs).flat(), def = subs.find(s => /staff salary/i.test(s)) || subs[0];
+    modal(`<h2>Add a person you pay monthly</h2>
+      <span class="fl">Name, as you write it in Merchant</span><input class="field" id="npName" style="width:100%">
+      <div class="row2"><div><span class="fl">Monthly amount</span><input class="field num" id="npAmt" inputmode="decimal" style="width:100%"></div><div><span class="fl">Day you pay</span><input class="field num" id="npDay" inputmode="numeric" value="27" style="width:100%"></div></div>
+      <span class="fl">Sub bucket</span><select class="field" id="npSub" style="width:100%">${subs.map(s => `<option ${s === def ? "selected" : ""}>${esc(s)}</option>`).join("")}</select>
+      <p class="err" id="npErr"></p><div class="btnrow"><button class="btn primary" id="npSave">Add</button><button class="btn" id="npCancel">Cancel</button></div>`);
+    $("npCancel").onclick = closeModal;
+    $("npSave").onclick = () => { const name = $("npName").value.trim(), a = parseFloat($("npAmt").value.replace(/,/g, "")), d = day($("npDay").value);
+      if (!name || !(a > 0) || !d) { $("npErr").textContent = "Fill in a name, an amount and a day between 1 and 31."; return; }
+      (S.payees = S.payees || []).push({id: "pay-" + uid(), name, sub: $("npSub").value, tag: "", amount: a, day: d, src: lastSourceFor(name) || ""}); closeModal(); commit(`${name} added to pay days`); };
+  };
 }
 function editBalance(btn) {
   const a = S.accounts.find(x => x.id === btn.dataset.acct);
