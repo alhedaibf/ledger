@@ -656,9 +656,17 @@ function migrate(st) {
   return st;
 }
 let saveTimer = null;
+const SETTING_KEYS = ["loan", "lists", "plan", "leave", "vac", "hol", "holGen", "dupOk", "cfg", "payees"];
+let settingSnap = {};
+function snapSettings() { if (S) SETTING_KEYS.forEach(kk => settingSnap[kk] = JSON.stringify(S[kk])); }
+function stampSettings() {
+  if (!S) return; S.su = S.su || {}; const now = Date.now();
+  SETTING_KEYS.forEach(kk => { const j = JSON.stringify(S[kk]); if (settingSnap[kk] !== undefined && settingSnap[kk] !== j) S.su[kk] = now; settingSnap[kk] = j; });
+}
 function commit(msg) {
   S.meta.dirty = (S.meta.dirty || 0) + 1;
   S.meta.changedAt = Date.now();
+  stampSettings();
   persist();
   scheduleBackup();
   if (typeof scheduleSync === "function") scheduleSync();
@@ -785,6 +793,7 @@ function renderLoan(left) {
       led.slice().reverse().slice(0, jShowAll ? 99 : 6).map(r => `<tr><td>${MS[+r.key.slice(5) - 1]} ${r.key.slice(0, 4)}</td><td>${r.due ? fmt(r.salary) : `<span class="faint">due ${+r.pd.slice(8)} ${MS[+r.pd.slice(5, 7) - 1]}</span>`}</td><td>${fmt(r.paid)}</td><td class="${r.run < 0 ? "warn" : ""}">${r.run > 0 ? "+" : r.run < 0 ? "−" : ""}${fmt(Math.abs(r.run))}</td></tr>`).join("")}</tbody></table>
     ${led.length > 6 ? `<button class="btn small" id="jAll" style="margin-top:10px">${jShowAll ? "Show fewer" : "Show all months"}</button>` : ""}`;
   if ($("jAll")) $("jAll").onclick = () => { jShowAll = !jShowAll; renderMoney(); };
+  $("jOpen").onkeydown = e => { if (e.key === "Enter") $("jOpen").blur(); };
   $("jOpen").onchange = () => { const v = parseFloat($("jOpen").value.replace(/,/g, "")); if (!isNaN(v)) { S.loan.jOpen = v; commit(`Saved what ${payee()} owed you at the start`); } };
 }
 let jShowAll = false;
@@ -1903,7 +1912,7 @@ async function buildWorkbook() {
   // Settings for a full restore
   const set = wb.addWorksheet("Settings");
   set.addRow(["Key", "Value"]).font = {bold: true};
-  ["v", "loan", "lists", "plan", "leave", "vac", "hol", "holGen", "dupOk", "last", "cfg", "deleted"].forEach(kk => set.addRow([kk, JSON.stringify(S[kk])]));
+  ["v", "loan", "lists", "plan", "leave", "vac", "hol", "holGen", "dupOk", "last", "cfg", "deleted", "payees", "su"].forEach(kk => set.addRow([kk, JSON.stringify(S[kk])]));
   set.addRow(["exported", new Date().toISOString()]);
   set.getColumn(1).width = 12; set.getColumn(2).width = 120;
   return await wb.xlsx.writeBuffer();
@@ -1951,6 +1960,7 @@ function renderAll() {
   renderView(view); updateStatus();
 }
 function afterLoad() {
+  snapSettings();
   for (let y = +TODAY.slice(0, 4); y <= +TODAY.slice(0, 4) + 1; y++) ensureHolidays(y);
   $("fab").hidden = false;
   const h = location.hash.slice(1); go(VIEWS.some(v => v[0] === h) ? h : "overview");
@@ -2064,6 +2074,9 @@ function mergeDocs(a, b) {
   const newer = ((b.meta || {}).changedAt || 0) > ((a.meta || {}).changedAt || 0) ? b : a;
   const out = JSON.parse(JSON.stringify(newer));
   out.meta = {...(a.meta || {}), changedAt: Math.max((a.meta || {}).changedAt || 0, (b.meta || {}).changedAt || 0)};
+  const su = {...(a.su || {})}; Object.entries(b.su || {}).forEach(([kk, v]) => { if (!su[kk] || v > su[kk]) su[kk] = v; });
+  SETTING_KEYS.forEach(kk => { const ta = (a.su || {})[kk] || 0, tb = (b.su || {})[kk] || 0; if (ta !== tb) out[kk] = JSON.parse(JSON.stringify(ta > tb ? a[kk] : b[kk])); });
+  out.su = su;
   const del = {...(a.deleted || {})}; Object.entries(b.deleted || {}).forEach(([kk, v]) => { if (!del[kk] || v > del[kk]) del[kk] = v; });
   out.deleted = del;
   const mergeList = (key, idf = x => x.id) => {
@@ -2097,7 +2110,7 @@ async function syncNow(loud) {
     if (S) {
       const sid = uid(); S.meta.syncId = sid;
       await uploadFile("dataId", DATAFILE, "application/json", JSON.stringify(forDrive(S)));
-      S.meta.baseSync = sid; S.meta.dirty = 0; delete S.meta.forcePush; S.meta.lastBackup = Date.now(); persist();
+      S.meta.baseSync = sid; S.meta.dirty = 0; delete S.meta.forcePush; snapSettings(); S.meta.lastBackup = Date.now(); persist();
       scheduleXlsx();
     }
     lastSync = Date.now(); driveState = "synced"; driveErr = "";
